@@ -249,6 +249,89 @@
               </div>
             </section>
 
+            <section class="panel" data-panel-label="Clean Finder">
+
+              <div class="card">
+
+                <h2>Clean Finder</h2>
+
+                <p class="hint">
+                    Got an explicit track? Paste its link or Spotify ID, or just
+                    type a title, and we'll hunt for a clean version – or one
+                    without the explicit label.
+                </p>
+
+                <div class="field">
+                    <label for="clean-single-input">
+                        Track
+                    </label>
+
+                    <input
+                        type="text"
+                        id="clean-single-input"
+                        placeholder="spotify:track:... or title and artist"
+                        autocomplete="off"
+                    >
+                </div>
+
+                <button id="clean-single-button">
+                    Find clean version
+                </button>
+
+                <div id="clean-single-result" aria-live="polite"></div>
+
+              </div>
+
+              <div class="card clean-batch-card">
+
+                <h2>Clean Batch</h2>
+
+                <p class="hint">
+                    Drop a .txt file with Spotify track IDs, URIs or links (one per line).
+                    You get a CSV with the clean alternative for every track.
+                </p>
+
+                <div id="clean-drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="Upload TXT file with track IDs">
+
+                    <svg class="dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 3v12"></path>
+                        <path d="M7 8l5-5 5 5"></path>
+                        <path d="M5 21h14"></path>
+                    </svg>
+
+                    <p>
+                        Drop a file here<br>
+                        or click to browse
+                    </p>
+
+                    <input
+                        type="file"
+                        id="clean-file-input"
+                        accept=".txt,text/plain"
+                        hidden
+                    >
+                </div>
+
+                <p id="clean-file-info" class="hint" hidden></p>
+
+                <div class="file-queue-buttons">
+                    <button id="clean-cancel-button" class="button-secondary" hidden>
+                        Cancel
+                    </button>
+
+                    <button id="clean-batch-button" hidden>
+                        Find clean versions
+                    </button>
+                </div>
+
+                <progress id="clean-progress" class="playlist-progress" value="0" max="100" hidden></progress>
+
+                <div id="clean-batch-result" aria-live="polite"></div>
+
+              </div>
+
+            </section>
+
         </main>
 
         <button type="button" id="panel-next" class="panel-arrow panel-arrow--next" aria-label="Next panel">
