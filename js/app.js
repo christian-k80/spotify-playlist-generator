@@ -579,9 +579,9 @@ function sanitizeFileName(name) {
 }
 
 
-function triggerTextFileDownload(fileName, content) {
+function triggerTextFileDownload(fileName, content, mimeType = "text/plain;charset=utf-8") {
 
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
 
     const link = document.createElement("a");
@@ -2218,6 +2218,610 @@ function setupFileDropZone() {
 
 
 // --------------------------------------------------
+// Clean Finder - Clean-Version bzw. Version ohne
+// Explicit-Kennzeichnung zu einem Titel suchen
+// --------------------------------------------------
+
+// Spotify hat das Search-Limit 2026 auf max. 10 gesenkt.
+const CLEAN_SEARCH_LIMIT = 10;
+
+// Pause zwischen zwei Titeln im Batch, damit das Rate Limit
+// nicht unnötig getriggert wird.
+const CLEAN_BATCH_DELAY_MS = 150;
+
+// Maximal erlaubter Längenunterschied (ms) zwischen Original und
+// Clean-Version; alles darüber gilt eher als anderer Mix/Remix.
+const CLEAN_MAX_DURATION_DIFF_MS = 15000;
+
+// Spaltenreihenfolge der CSV-Ausgabe.
+const CLEAN_CSV_COLUMNS = [
+    "Original URI",
+    "Original Name",
+    "Original Artist(s)",
+    "Original Explicit",
+    "Status",
+    "Match Type",
+    "Clean URI",
+    "Clean Name",
+    "Clean Artist(s)",
+    "Clean Album",
+    "Clean Duration (ms)"
+];
+
+let cleanBatchTrackIds = [];
+let cleanBatchFileName = "";
+let cleanBatchRunning = false;
+let cleanBatchCancelRequested = false;
+
+
+// Normalisiert einen Titel für den Vergleich: Kleinschreibung,
+// ohne Akzente, ohne Zusätze wie "(Clean)", "- Radio Edit" oder
+// "(feat. ...)" und ohne Sonderzeichen.
+function normalizeTrackTitle(title) {
+
+    return String(title || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[̀-ͯ]/g, "")
+        .replace(/[(\[][^)\]]*(clean|explicit|edited|censored|radio edit|album version|feat\.?|ft\.?|with)[^)\]]*[)\]]/g, " ")
+        .replace(/\s-\s.*(clean|explicit|edited|censored|radio edit|album version|feat\.?|ft\.?).*$/g, " ")
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
+}
+
+
+function normalizeArtistName(name) {
+
+    return String(name || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[̀-ͯ]/g, "")
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
+}
+
+
+function hasCleanTag(title) {
+    return /\b(clean|edited|censored|radio edit)\b/i.test(title || "");
+}
+
+
+function formatTrackArtists(track) {
+
+    return (track.artists || []).map(artist => artist.name).join(", ");
+}
+
+
+// Wählt aus den Suchtreffern die beste Clean-Alternative zu
+// "original". Voraussetzungen: nicht explicit, andere Track-ID,
+// gleicher Haupt-Künstler und gleicher (normalisierter) Titel.
+// Die Sortierung bevorzugt ähnliche Länge, gleiches Album und
+// ausdrücklich als "Clean" markierte Titel.
+function pickCleanCandidates(original, searchItems) {
+
+    const originalTitle = normalizeTrackTitle(original.name);
+    const mainArtist = normalizeArtistName(original.artists?.[0]?.name);
+
+    const seen = new Set();
+    const candidates = [];
+
+    for (const item of searchItems) {
+
+        if (!item || !item.id || item.id === original.id || seen.has(item.id)) {
+            continue;
+        }
+
+        seen.add(item.id);
+
+        // Nur eindeutig nicht-explizite Treffer zählen.
+        if (item.explicit !== false) {
+            continue;
+        }
+
+        if (normalizeTrackTitle(item.name) !== originalTitle) {
+            continue;
+        }
+
+        const candidateArtists = (item.artists || []).map(a => normalizeArtistName(a.name));
+
+        if (!candidateArtists.includes(mainArtist)) {
+            continue;
+        }
+
+        const durationDiff = Math.abs(
+            (item.duration_ms || 0) - (original.duration_ms || 0)
+        );
+
+        if (original.duration_ms && item.duration_ms &&
+            durationDiff > CLEAN_MAX_DURATION_DIFF_MS) {
+            continue;
+        }
+
+        let score = 0;
+
+        score -= durationDiff / 1000;
+
+        if (item.album?.name && item.album.name === original.album?.name) {
+            score += 5;
+        }
+
+        if (hasCleanTag(item.name)) {
+            score += 3;
+        }
+
+        candidates.push({
+            track: item,
+            score,
+            matchType: hasCleanTag(item.name) ? "Tagged clean" : "Unmarked"
+        });
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+
+    return candidates;
+}
+
+
+// Lädt einen einzelnen Titel (GET /tracks/{id} - der Batch-
+// Endpoint ist in Development Mode nicht verlässlich verfügbar).
+async function fetchTrackById(trackId, onWaiting) {
+
+    const response = await fetchSpotifyApi(
+        `https://api.spotify.com/v1/tracks/${trackId}`,
+        undefined,
+        onWaiting
+    );
+
+    if (!response.ok) {
+        throw new Error(await buildApiErrorMessage(response, "Couldn't load the track"));
+    }
+
+    return response.json();
+}
+
+
+async function searchTracks(query, onWaiting) {
+
+    const params = new URLSearchParams({
+        q: query,
+        type: "track",
+        limit: String(CLEAN_SEARCH_LIMIT)
+    });
+
+    const response = await fetchSpotifyApi(
+        `https://api.spotify.com/v1/search?${params.toString()}`,
+        undefined,
+        onWaiting
+    );
+
+    if (!response.ok) {
+        throw new Error(await buildApiErrorMessage(response, "Search failed"));
+    }
+
+    const data = await response.json();
+
+    return data?.tracks?.items || [];
+}
+
+
+// Sucht zu einem Original-Track die Clean-Alternativen.
+// Rückgabe: { status, candidates } mit status
+// "already-clean" | "found" | "not-found".
+async function findCleanVersions(original, onWaiting) {
+
+    if (original.explicit === false) {
+        return { status: "already-clean", candidates: [] };
+    }
+
+    const title = original.name || "";
+    const artist = original.artists?.[0]?.name || "";
+
+    // Erst die gezielte Feldsuche, danach eine freie Suche mit
+    // "Clean"-Zusatz, falls die erste nichts Passendes liefert.
+    const queries = [
+        `track:"${title.replace(/"/g, " ")}" artist:"${artist.replace(/"/g, " ")}"`,
+        `${title} ${artist} clean`
+    ];
+
+    for (const query of queries) {
+
+        const items = await searchTracks(query, onWaiting);
+        const candidates = pickCleanCandidates(original, items);
+
+        if (candidates.length > 0) {
+            return { status: "found", candidates };
+        }
+    }
+
+    return { status: "not-found", candidates: [] };
+}
+
+
+function describeCleanStatus(status) {
+
+    if (status === "already-clean") {
+        return "Already clean";
+    }
+
+    if (status === "found") {
+        return "Clean version found";
+    }
+
+    if (status === "error") {
+        return "Error";
+    }
+
+    return "No clean version found";
+}
+
+
+// --------------------------------------------------
+// Einzelsuche
+// --------------------------------------------------
+
+function buildCleanTrackRowHtml(track, label) {
+
+    const covers = track.album?.images || [];
+    const thumbnailUrl = covers[covers.length - 1]?.url;
+
+    const cover = thumbnailUrl ?
+        `<img class="track-preview-cover" src="${escapeHtml(thumbnailUrl)}" alt="">` :
+        "";
+
+    const badge = track.explicit === true ?
+        `<span class="clean-badge clean-badge--explicit">E</span>` : "";
+
+    const link = track.uri ? `
+        <a class="track-preview-open" href="${escapeHtml(track.uri)}"
+           aria-label="Open &quot;${escapeHtml(track.name || "track")}&quot; in Spotify">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                <path d="M15 3h6v6"></path>
+                <path d="M10 14L21 3"></path>
+            </svg>
+        </a>` : "";
+
+    return `
+        <div class="clean-result-row">
+            <p class="clean-result-label">${escapeHtml(label)}</p>
+            <div class="track-preview-item">
+                ${cover}
+                <span>${escapeHtml(track.name || "Unknown track")} — ${escapeHtml(formatTrackArtists(track))}</span>
+                ${badge}
+                ${link}
+            </div>
+        </div>
+    `;
+}
+
+
+async function runCleanSingleSearch() {
+
+    const button = document.getElementById("clean-single-button");
+    const input = document.getElementById("clean-single-input");
+    const result = document.getElementById("clean-single-result");
+
+    if (!button || !input || !result || button.disabled) {
+        return;
+    }
+
+    const value = input.value.trim();
+
+    if (!value) {
+        result.textContent = "Type a title or paste a track link first.";
+        return;
+    }
+
+    button.disabled = true;
+    result.textContent = "Searching...";
+
+    const onWaiting = (seconds, attempt, reason) => {
+        result.textContent = buildRateLimitMessage(seconds, reason);
+    };
+
+    try {
+
+        let original;
+
+        const trackId = extractTrackId(value);
+
+        if (trackId) {
+
+            original = await fetchTrackById(trackId, onWaiting);
+
+        } else {
+
+            // Freie Texteingabe: bester Treffer wird zum Original.
+            const hits = await searchTracks(value, onWaiting);
+
+            if (hits.length === 0) {
+                result.textContent = "No track found for that search.";
+                return;
+            }
+
+            // Bevorzugt einen expliziten Treffer als Referenz, sonst Top-Treffer.
+            original = hits.find(hit => hit.explicit === true) || hits[0];
+        }
+
+        const { status, candidates } = await findCleanVersions(original, onWaiting);
+
+        let html = buildCleanTrackRowHtml(original, "Original");
+
+        if (status === "already-clean") {
+
+            html += `<p class="clean-result-note">This one has no explicit label already. Nothing to swap.</p>`;
+
+        } else if (status === "found") {
+
+            html += buildCleanTrackRowHtml(
+                candidates[0].track,
+                `Best match · ${candidates[0].matchType}`
+            );
+
+            for (const alt of candidates.slice(1, 3)) {
+                html += buildCleanTrackRowHtml(alt.track, `Alternative · ${alt.matchType}`);
+            }
+
+        } else {
+
+            html += `<p class="clean-result-note">No clean version found. Spotify might simply not have one.</p>`;
+        }
+
+        result.innerHTML = html;
+
+    } catch (error) {
+
+        console.error(error);
+        result.textContent = error.message || "Search didn't work out.";
+        await updateLoginStatus();
+
+    } finally {
+
+        button.disabled = false;
+    }
+}
+
+
+// --------------------------------------------------
+// Batch (TXT -> CSV)
+// --------------------------------------------------
+
+async function loadCleanBatchFile(fileList) {
+
+    const info = document.getElementById("clean-file-info");
+    const batchButton = document.getElementById("clean-batch-button");
+    const result = document.getElementById("clean-batch-result");
+
+    const file = fileList && fileList[0];
+
+    if (!file || cleanBatchRunning) {
+        return;
+    }
+
+    result.textContent = "";
+
+    if (!/\.txt$/i.test(file.name) && file.type !== "text/plain") {
+        info.hidden = false;
+        info.textContent = "That's not a .txt file.";
+        return;
+    }
+
+    const text = await file.text();
+    const { trackIds, invalidEntries, duplicateCount } = parseTrackLines(text);
+
+    cleanBatchTrackIds = trackIds;
+    cleanBatchFileName = file.name;
+
+    const parts = [`${trackIds.length} tracks loaded from "${file.name}".`];
+
+    if (duplicateCount > 0) {
+        parts.push(`${duplicateCount} duplicates skipped.`);
+    }
+
+    if (invalidEntries.length > 0) {
+        parts.push(`${invalidEntries.length} invalid lines ignored.`);
+    }
+
+    info.hidden = false;
+    info.textContent = parts.join(" ");
+
+    batchButton.hidden = trackIds.length === 0;
+}
+
+
+// Baut aus den Ergebniszeilen den CSV-Text (Semikolon-getrennt,
+// passend zum Export, damit deutsches Excel ihn direkt öffnet).
+function buildCleanCsv(rows) {
+
+    const lines = [CLEAN_CSV_COLUMNS.join(";")];
+
+    for (const row of rows) {
+        lines.push(CLEAN_CSV_COLUMNS.map(col => sanitizeExportField(row[col])).join(";"));
+    }
+
+    return lines.join("\r\n");
+}
+
+
+async function runCleanBatch() {
+
+    const batchButton = document.getElementById("clean-batch-button");
+    const cancelButton = document.getElementById("clean-cancel-button");
+    const progressBar = document.getElementById("clean-progress");
+    const result = document.getElementById("clean-batch-result");
+
+    if (cleanBatchRunning || cleanBatchTrackIds.length === 0) {
+        return;
+    }
+
+    cleanBatchRunning = true;
+    cleanBatchCancelRequested = false;
+    batchButton.disabled = true;
+    cancelButton.hidden = false;
+    progressBar.hidden = false;
+    progressBar.value = 0;
+
+    const total = cleanBatchTrackIds.length;
+    const rows = [];
+    const counts = { found: 0, "already-clean": 0, "not-found": 0, error: 0 };
+
+    try {
+
+        for (let index = 0; index < total; index++) {
+
+            if (cleanBatchCancelRequested) {
+                break;
+            }
+
+            const trackId = cleanBatchTrackIds[index];
+            const row = Object.fromEntries(CLEAN_CSV_COLUMNS.map(col => [col, ""]));
+            row["Original URI"] = `spotify:track:${trackId}`;
+
+            result.textContent = `Checking track ${index + 1} of ${total}...`;
+
+            const onWaiting = (seconds, attempt, reason) => {
+                result.textContent = buildRateLimitMessage(seconds, reason);
+            };
+
+            try {
+
+                const original = await fetchTrackById(trackId, onWaiting);
+
+                row["Original Name"] = original.name;
+                row["Original Artist(s)"] = formatTrackArtists(original);
+                row["Original Explicit"] = original.explicit === true ? "yes" :
+                    (original.explicit === false ? "no" : "unknown");
+
+                const { status, candidates } = await findCleanVersions(original, onWaiting);
+
+                row["Status"] = describeCleanStatus(status);
+                counts[status]++;
+
+                if (status === "found") {
+
+                    const best = candidates[0];
+
+                    row["Match Type"] = best.matchType;
+                    row["Clean URI"] = best.track.uri;
+                    row["Clean Name"] = best.track.name;
+                    row["Clean Artist(s)"] = formatTrackArtists(best.track);
+                    row["Clean Album"] = best.track.album?.name || "";
+                    row["Clean Duration (ms)"] = best.track.duration_ms;
+
+                } else if (status === "already-clean") {
+
+                    row["Clean URI"] = original.uri;
+                    row["Clean Name"] = original.name;
+                    row["Clean Artist(s)"] = formatTrackArtists(original);
+                    row["Clean Album"] = original.album?.name || "";
+                    row["Clean Duration (ms)"] = original.duration_ms;
+                }
+
+            } catch (error) {
+
+                console.error(error);
+
+                row["Status"] = `Error: ${error.message}`;
+                counts.error++;
+
+                // Ohne gültige Sitzung bringt Weitermachen nichts.
+                if (/Session expired|Not connected/.test(error.message)) {
+                    rows.push(row);
+                    throw error;
+                }
+            }
+
+            rows.push(row);
+            progressBar.value = Math.round(((index + 1) / total) * 100);
+
+            await new Promise(resolve => setTimeout(resolve, CLEAN_BATCH_DELAY_MS));
+        }
+
+    } catch (error) {
+
+        result.textContent = error.message || "Batch stopped unexpectedly.";
+        await updateLoginStatus();
+
+    }
+
+    if (rows.length > 0) {
+
+        const baseName = sanitizeFileName(cleanBatchFileName.replace(/\.txt$/i, ""));
+        const fileName = `${baseName}_clean.csv`;
+
+        // BOM, damit Excel UTF-8 (Umlaute etc.) korrekt erkennt.
+        triggerTextFileDownload(
+            fileName,
+            "﻿" + buildCleanCsv(rows),
+            "text/csv;charset=utf-8"
+        );
+
+        const summary =
+            `${counts.found} clean versions found, ` +
+            `${counts["already-clean"]} already clean, ` +
+            `${counts["not-found"]} without alternative` +
+            (counts.error > 0 ? `, ${counts.error} errors` : "");
+
+        result.textContent = (cleanBatchCancelRequested ? "Cancelled. " : "Done. ") +
+            `${summary}. Saved ${rows.length} rows to "${fileName}".`;
+
+        pulseCard(result.closest(".card"));
+    }
+
+    cleanBatchRunning = false;
+    batchButton.disabled = false;
+    cancelButton.hidden = true;
+    progressBar.hidden = true;
+}
+
+
+function setupCleanDropZone() {
+
+    const dropZone = document.getElementById("clean-drop-zone");
+    const fileInput = document.getElementById("clean-file-input");
+
+    if (!dropZone || !fileInput) {
+        console.warn("The Clean Finder drop zone was not found in the HTML.");
+        return;
+    }
+
+    dropZone.addEventListener("click", () => fileInput.click());
+
+    dropZone.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            fileInput.click();
+        }
+    });
+
+    fileInput.addEventListener("change", async (event) => {
+        await loadCleanBatchFile(event.target.files);
+        fileInput.value = "";
+    });
+
+    ["dragenter", "dragover"].forEach(eventName => {
+        dropZone.addEventListener(eventName, (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            dropZone.classList.add("drop-zone--active");
+        });
+    });
+
+    ["dragleave", "drop"].forEach(eventName => {
+        dropZone.addEventListener(eventName, (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            dropZone.classList.remove("drop-zone--active");
+        });
+    });
+
+    dropZone.addEventListener("drop", async (event) => {
+        await loadCleanBatchFile(event.dataTransfer?.files);
+    });
+}
+
+
+// --------------------------------------------------
 // Panel-Navigation (Swipe / Pfeile / Punkte / Tastatur)
 // --------------------------------------------------
 
@@ -2366,6 +2970,9 @@ addClickListener("create-playlist-button", createPlaylist);
 addClickListener("create-playlists-from-files-button", createPlaylistsFromFiles);
 addClickListener("clear-file-queue-button", clearFileQueue);
 addClickListener("export-playlist-button", exportPlaylist);
+addClickListener("clean-single-button", runCleanSingleSearch);
+addClickListener("clean-batch-button", runCleanBatch);
+addClickListener("clean-cancel-button", () => { cleanBatchCancelRequested = true; });
 addClickListener("load-playlists-button", loadMyPlaylists);
 addClickListener("export-selected-playlists-button", exportSelectedPlaylists);
 addChangeListener("select-all-playlists-toggle", (event) => toggleSelectAllPlaylists(event.target.checked));
@@ -2375,6 +2982,15 @@ addChangeListener("select-all-playlists-toggle", (event) => toggleSelectAllPlayl
 // --------------------------------------------------
 
 setupFileDropZone();
+setupCleanDropZone();
 setupPanelNavigation();
 handleAuthorizationCallback();
 updateLoginStatus();
+
+// Enter im Einzelsuche-Feld startet die Suche.
+document.getElementById("clean-single-input")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+        event.preventDefault();
+        runCleanSingleSearch();
+    }
+});
