@@ -12,7 +12,9 @@ const SCOPES = [
     "playlist-modify-public",
     "playlist-modify-private",
     "playlist-read-private",
-    "playlist-read-collaborative"
+    "playlist-read-collaborative",
+    // Für "Get Playback State" (GET /me/player) auf der Startseite.
+    "user-read-playback-state"
 ];
 
 // Anzahl Titel pro Seite beim paginierten Abrufen einer Playlist
@@ -406,6 +408,8 @@ async function updateLoginStatus() {
         button.disabled = false;
         button.dataset.connected = "true";
 
+        setPlaybackSectionVisible(true);
+
     } else {
 
         status.textContent = "Not connected yet.";
@@ -414,6 +418,8 @@ async function updateLoginStatus() {
         button.textContent = "Connect with Spotify";
         button.disabled = false;
         button.dataset.connected = "false";
+
+        setPlaybackSectionVisible(false);
     }
 }
 
@@ -2273,6 +2279,235 @@ function setupFileDropZone() {
 
 
 // --------------------------------------------------
+// Playback State des angemeldeten Nutzers (GET /me/player)
+// --------------------------------------------------
+
+// Intervall für das optionale automatische Aktualisieren. Bewusst
+// nicht zu kurz, weil die API-Quota knapp bemessen ist.
+const PLAYBACK_AUTO_REFRESH_MS = 15000;
+
+let playbackAutoTimer = null;
+let playbackRequestRunning = false;
+
+
+function formatDuration(ms) {
+
+    const totalSeconds = Math.max(0, Math.floor((ms || 0) / 1000));
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = String(totalSeconds % 60).padStart(2, "0");
+
+    return `${minutes}:${seconds}`;
+}
+
+
+function stopPlaybackAutoRefresh() {
+
+    if (playbackAutoTimer) {
+        clearInterval(playbackAutoTimer);
+        playbackAutoTimer = null;
+    }
+
+    const toggle = document.getElementById("playback-auto-toggle");
+
+    if (toggle) {
+        toggle.checked = false;
+    }
+}
+
+
+function setPlaybackSectionVisible(visible) {
+
+    const section = document.getElementById("playback-section");
+
+    if (!section) {
+        return;
+    }
+
+    section.hidden = !visible;
+
+    if (!visible) {
+        stopPlaybackAutoRefresh();
+    }
+}
+
+
+function buildPlaybackHtml(state) {
+
+    const item = state.item;
+    const device = state.device;
+
+    const lines = [];
+
+    if (state.currently_playing_type === "ad") {
+
+        lines.push(`<p class="playback-title">An ad is playing.</p>`);
+
+    } else if (item) {
+
+        const isEpisode = item.type === "episode";
+
+        const subtitle = isEpisode ?
+            (item.show?.name || "") :
+            (item.artists || []).map(artist => artist.name).join(", ");
+
+        const covers = (isEpisode ? item.images : item.album?.images) || [];
+        const coverUrl = covers[0]?.url;
+
+        const cover = coverUrl ?
+            `<img class="playback-cover" src="${escapeHtml(coverUrl)}" alt="">` : "";
+
+        const openLink = item.uri ? `
+            <a class="track-preview-open" href="${escapeHtml(item.uri)}"
+               aria-label="Open &quot;${escapeHtml(item.name || "item")}&quot; in Spotify">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                    <path d="M15 3h6v6"></path>
+                    <path d="M10 14L21 3"></path>
+                </svg>
+            </a>` : "";
+
+        const progress = item.duration_ms ?
+            Math.min(100, Math.round(((state.progress_ms || 0) / item.duration_ms) * 100)) : 0;
+
+        lines.push(`
+            <div class="playback-main">
+                ${cover}
+                <div class="playback-text">
+                    <p class="playback-title">${escapeHtml(item.name || "Unknown")} ${openLink}</p>
+                    <p class="playback-sub">${escapeHtml(subtitle)}</p>
+                    ${!isEpisode && item.album?.name ?
+                        `<p class="playback-sub">${escapeHtml(item.album.name)}</p>` : ""}
+                </div>
+            </div>
+            <progress class="playback-progress" value="${progress}" max="100"></progress>
+            <p class="playback-sub">
+                ${state.is_playing ? "Playing" : "Paused"} ·
+                ${escapeHtml(formatDuration(state.progress_ms))} / ${escapeHtml(formatDuration(item.duration_ms))}
+            </p>
+        `);
+
+    } else {
+
+        lines.push(`<p class="playback-title">${state.is_playing ? "Playing" : "Paused"}</p>`);
+    }
+
+    const details = [];
+
+    if (device) {
+
+        const volume = typeof device.volume_percent === "number" ?
+            ` · ${device.volume_percent}%` : "";
+
+        details.push(`Device: ${escapeHtml(device.name || "Unknown")} (${escapeHtml(device.type || "?")})${volume}`);
+    }
+
+    details.push(`Shuffle: ${state.shuffle_state ? "on" : "off"}`);
+    details.push(`Repeat: ${escapeHtml(state.repeat_state || "off")}`);
+
+    if (state.context?.type) {
+        details.push(`Source: ${escapeHtml(state.context.type)}`);
+    }
+
+    lines.push(`<p class="playback-details">${details.join("<br>")}</p>`);
+
+    return lines.join("");
+}
+
+
+async function refreshPlaybackState() {
+
+    const result = document.getElementById("playback-result");
+    const button = document.getElementById("playback-refresh-button");
+
+    if (!result || playbackRequestRunning) {
+        return;
+    }
+
+    playbackRequestRunning = true;
+
+    if (button) {
+        button.disabled = true;
+    }
+
+    try {
+
+        const response = await fetchSpotifyApi(
+            "https://api.spotify.com/v1/me/player?additional_types=track,episode",
+            undefined,
+            (seconds, attempt, reason) => {
+                result.textContent = buildRateLimitMessage(seconds, reason);
+            }
+        );
+
+        // 204: Es gibt aktuell kein aktives Wiedergabegerät.
+        if (response.status === 204) {
+
+            result.textContent = "Nothing playing right now. Start a track in any Spotify app and refresh.";
+            return;
+        }
+
+        // 403: Token hat den Scope "user-read-playback-state" noch nicht
+        // (Login stammt aus der Zeit davor) oder der Account ist nicht
+        // freigeschaltet.
+        if (response.status === 403) {
+
+            result.textContent =
+                "No permission for playback info. Disconnect and connect again to grant it.";
+            stopPlaybackAutoRefresh();
+            return;
+        }
+
+        if (!response.ok) {
+            throw new Error(await buildApiErrorMessage(response, "Couldn't load the playback state"));
+        }
+
+        const state = await response.json();
+
+        result.innerHTML = buildPlaybackHtml(state);
+
+    } catch (error) {
+
+        console.error(error);
+
+        result.textContent = error.message || "Playback state didn't load.";
+        stopPlaybackAutoRefresh();
+
+    } finally {
+
+        playbackRequestRunning = false;
+
+        if (button) {
+            button.disabled = false;
+        }
+    }
+}
+
+
+function togglePlaybackAutoRefresh(enabled) {
+
+    if (playbackAutoTimer) {
+        clearInterval(playbackAutoTimer);
+        playbackAutoTimer = null;
+    }
+
+    if (!enabled) {
+        return;
+    }
+
+    refreshPlaybackState();
+
+    playbackAutoTimer = setInterval(() => {
+
+        // Im Hintergrund-Tab keine Quota verbrauchen.
+        if (!document.hidden) {
+            refreshPlaybackState();
+        }
+
+    }, PLAYBACK_AUTO_REFRESH_MS);
+}
+
+
+// --------------------------------------------------
 // Clean Finder - Clean-Version bzw. Version ohne
 // Explicit-Kennzeichnung zu einem Titel suchen
 // --------------------------------------------------
@@ -3039,6 +3274,8 @@ addClickListener("create-playlist-button", createPlaylist);
 addClickListener("create-playlists-from-files-button", createPlaylistsFromFiles);
 addClickListener("clear-file-queue-button", clearFileQueue);
 addClickListener("export-playlist-button", exportPlaylist);
+addClickListener("playback-refresh-button", refreshPlaybackState);
+addChangeListener("playback-auto-toggle", (event) => togglePlaybackAutoRefresh(event.target.checked));
 addClickListener("clean-single-button", runCleanSingleSearch);
 addClickListener("clean-batch-button", runCleanBatch);
 addClickListener("clean-cancel-button", () => { cleanBatchCancelRequested = true; });
