@@ -1480,6 +1480,43 @@ function buildRateLimitMessage(waitSeconds, reason) {
 }
 
 
+// Wird geworfen, wenn Warten keinen Sinn mehr macht (Quota
+// aufgebraucht, sehr lange Wartezeit oder zu viele Wiederholungen).
+// Trägt die von Spotify genannte Wartezeit und den Grund mit.
+class RateLimitAbortError extends Error {
+
+    constructor(message, waitSeconds, reason) {
+        super(message);
+        this.name = "RateLimitAbortError";
+        this.waitSeconds = waitSeconds;
+        this.reason = reason;
+    }
+}
+
+// Ab dieser Retry-After-Zeit wird nicht mehr automatisch gewartet.
+const MAX_AUTO_WAIT_SECONDS = 120;
+
+
+// Formatiert Sekunden lesbar (z. B. "3 h 20 min").
+function formatWaitTime(seconds) {
+
+    if (seconds < 90) {
+        return `${seconds} s`;
+    }
+
+    const minutes = Math.round(seconds / 60);
+
+    if (minutes < 90) {
+        return `${minutes} min`;
+    }
+
+    const hours = Math.floor(minutes / 60);
+    const restMinutes = minutes % 60;
+
+    return restMinutes ? `${hours} h ${restMinutes} min` : `${hours} h`;
+}
+
+
 async function fetchWithRateLimitRetry(url, options, onWaiting) {
 
     let attempt = 0;
@@ -1494,10 +1531,6 @@ async function fetchWithRateLimitRetry(url, options, onWaiting) {
         }
 
         attempt += 1;
-
-        if (attempt > MAX_RATE_LIMIT_RETRIES) {
-            throw new Error("Rate limit: too many retries, aborting.");
-        }
 
         const retryAfterHeader = response.headers.get("Retry-After");
 
@@ -1522,6 +1555,28 @@ async function fetchWithRateLimitRetry(url, options, onWaiting) {
             reason = errorData?.error?.reason || null;
         } catch {
             // Body war kein JSON oder leer - ohne Grund weitermachen.
+        }
+
+        // Quota aufgebraucht oder sehr lange Sperre: Spotify rät von
+        // automatischen Wiederholungen ab - sofort abbrechen und die
+        // Wartezeit melden, statt die Sperre durch Anfragen zu verlängern.
+        if (reason === "QUOTA_EXCEEDED" || waitSeconds > MAX_AUTO_WAIT_SECONDS) {
+
+            throw new RateLimitAbortError(
+                `Spotify's quota is used up${reason ? ` (${reason})` : ""}. ` +
+                `Try again in about ${formatWaitTime(waitSeconds)}.`,
+                waitSeconds,
+                reason
+            );
+        }
+
+        if (attempt > MAX_RATE_LIMIT_RETRIES) {
+
+            throw new RateLimitAbortError(
+                "Spotify keeps rate-limiting us. Wait a few minutes and try again.",
+                waitSeconds,
+                reason
+            );
         }
 
         if (onWaiting) {
@@ -2664,6 +2719,7 @@ async function runCleanBatch() {
     const total = cleanBatchTrackIds.length;
     const rows = [];
     const counts = { found: 0, "already-clean": 0, "not-found": 0, error: 0 };
+    let stopMessage = "";
 
     try {
 
@@ -2724,7 +2780,15 @@ async function runCleanBatch() {
                 row["Status"] = `Error: ${error.message}`;
                 counts.error++;
 
-                // Ohne gültige Sitzung bringt Weitermachen nichts.
+                // Ohne gültige Sitzung oder bei gesperrter Quota bringt
+                // Weitermachen nichts - Batch stoppen, Teilergebnis sichern.
+                if (error instanceof RateLimitAbortError) {
+                    row["Status"] = "Stopped: rate limit";
+                    counts.error--;
+                    rows.push(row);
+                    throw error;
+                }
+
                 if (/Session expired|Not connected/.test(error.message)) {
                     rows.push(row);
                     throw error;
@@ -2739,9 +2803,12 @@ async function runCleanBatch() {
 
     } catch (error) {
 
-        result.textContent = error.message || "Batch stopped unexpectedly.";
-        await updateLoginStatus();
+        stopMessage = (error.message || "Batch stopped unexpectedly.") +
+            ` Stopped after ${Math.max(rows.length - 1, 0)} of ${total} tracks.`;
 
+        if (!(error instanceof RateLimitAbortError)) {
+            await updateLoginStatus();
+        }
     }
 
     if (rows.length > 0) {
@@ -2762,8 +2829,10 @@ async function runCleanBatch() {
             `${counts["not-found"]} without alternative` +
             (counts.error > 0 ? `, ${counts.error} errors` : "");
 
-        result.textContent = (cleanBatchCancelRequested ? "Cancelled. " : "Done. ") +
-            `${summary}. Saved ${rows.length} rows to "${fileName}".`;
+        const prefix = stopMessage ? `${stopMessage} ` :
+            (cleanBatchCancelRequested ? "Cancelled. " : "Done. ");
+
+        result.textContent = `${prefix}${summary}. Saved ${rows.length} rows to "${fileName}".`;
 
         pulseCard(result.closest(".card"));
     }
