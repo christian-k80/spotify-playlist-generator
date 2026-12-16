@@ -2282,37 +2282,7 @@ function setupFileDropZone() {
 // Playback State des angemeldeten Nutzers (GET /me/player)
 // --------------------------------------------------
 
-// Intervall für das optionale automatische Aktualisieren. Bewusst
-// nicht zu kurz, weil die API-Quota knapp bemessen ist.
-const PLAYBACK_AUTO_REFRESH_MS = 15000;
-
-let playbackAutoTimer = null;
 let playbackRequestRunning = false;
-
-
-function formatDuration(ms) {
-
-    const totalSeconds = Math.max(0, Math.floor((ms || 0) / 1000));
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = String(totalSeconds % 60).padStart(2, "0");
-
-    return `${minutes}:${seconds}`;
-}
-
-
-function stopPlaybackAutoRefresh() {
-
-    if (playbackAutoTimer) {
-        clearInterval(playbackAutoTimer);
-        playbackAutoTimer = null;
-    }
-
-    const toggle = document.getElementById("playback-auto-toggle");
-
-    if (toggle) {
-        toggle.checked = false;
-    }
-}
 
 
 function setPlaybackSectionVisible(visible) {
@@ -2324,10 +2294,6 @@ function setPlaybackSectionVisible(visible) {
     }
 
     section.hidden = !visible;
-
-    if (!visible) {
-        stopPlaybackAutoRefresh();
-    }
 }
 
 
@@ -2366,9 +2332,6 @@ function buildPlaybackHtml(state) {
                 </svg>
             </a>` : "";
 
-        const progress = item.duration_ms ?
-            Math.min(100, Math.round(((state.progress_ms || 0) / item.duration_ms) * 100)) : 0;
-
         lines.push(`
             <div class="playback-main">
                 ${cover}
@@ -2377,13 +2340,9 @@ function buildPlaybackHtml(state) {
                     <p class="playback-sub">${escapeHtml(subtitle)}</p>
                     ${!isEpisode && item.album?.name ?
                         `<p class="playback-sub">${escapeHtml(item.album.name)}</p>` : ""}
+                    <p class="playback-sub">${state.is_playing ? "Playing" : "Paused"}</p>
                 </div>
             </div>
-            <progress class="playback-progress" value="${progress}" max="100"></progress>
-            <p class="playback-sub">
-                ${state.is_playing ? "Playing" : "Paused"} ·
-                ${escapeHtml(formatDuration(state.progress_ms))} / ${escapeHtml(formatDuration(item.duration_ms))}
-            </p>
         `);
 
     } else {
@@ -2453,7 +2412,6 @@ async function refreshPlaybackState() {
 
             result.textContent =
                 "No permission for playback info. Disconnect and connect again to grant it.";
-            stopPlaybackAutoRefresh();
             return;
         }
 
@@ -2470,7 +2428,6 @@ async function refreshPlaybackState() {
         console.error(error);
 
         result.textContent = error.message || "Playback state didn't load.";
-        stopPlaybackAutoRefresh();
 
     } finally {
 
@@ -2480,30 +2437,6 @@ async function refreshPlaybackState() {
             button.disabled = false;
         }
     }
-}
-
-
-function togglePlaybackAutoRefresh(enabled) {
-
-    if (playbackAutoTimer) {
-        clearInterval(playbackAutoTimer);
-        playbackAutoTimer = null;
-    }
-
-    if (!enabled) {
-        return;
-    }
-
-    refreshPlaybackState();
-
-    playbackAutoTimer = setInterval(() => {
-
-        // Im Hintergrund-Tab keine Quota verbrauchen.
-        if (!document.hidden) {
-            refreshPlaybackState();
-        }
-
-    }, PLAYBACK_AUTO_REFRESH_MS);
 }
 
 
@@ -3275,7 +3208,6 @@ addClickListener("create-playlists-from-files-button", createPlaylistsFromFiles)
 addClickListener("clear-file-queue-button", clearFileQueue);
 addClickListener("export-playlist-button", exportPlaylist);
 addClickListener("playback-refresh-button", refreshPlaybackState);
-addChangeListener("playback-auto-toggle", (event) => togglePlaybackAutoRefresh(event.target.checked));
 addClickListener("clean-single-button", runCleanSingleSearch);
 addClickListener("clean-batch-button", runCleanBatch);
 addClickListener("clean-cancel-button", () => { cleanBatchCancelRequested = true; });
